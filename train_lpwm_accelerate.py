@@ -40,6 +40,7 @@ from utils.util_func import plot_keypoints_on_image_batch, prepare_logdir, save_
 from eval.eval_model import evaluate_validation_elbo_dyn, animate_trajectory_lpwm
 from eval.eval_gen_metrics import eval_lpwm_im_metric
 from accelerate import Accelerator, DistributedDataParallelKwargs
+from accelerate.utils import gather_object
 from utils.compile_utils import compile_for_training, compile_mode_from_config
 
 matplotlib.use("Agg")
@@ -82,6 +83,14 @@ def train_ddlp(config_path='./configs/balls.json'):
     torch.backends.cudnn.benchmark = cudnn_benchmark
     torch.backends.cudnn.deterministic = cudnn_deterministic
     max_steps_per_epoch = config.get('max_steps_per_epoch')  # cap training steps per epoch (short runs); None = all
+    # resume_dir (opt-in, as train_lpwm.py): fixed run directory instead of a new timestamped one; the full training
+    # state (model, optimizer, scheduler, counters, history, RNG states of every process) is saved to
+    # <resume_dir>/saves/resume.pth after every epoch and loaded at start if present (preemption / requeue).
+    # Resuming needs the same number of processes.
+    resume_dir = config.get('resume_dir')
+    # keep_every_steps (opt-in, needs resume_dir): also keep the model weights whenever the iteration count at the end
+    # of an epoch is a multiple of it, in saves/keep/ (written before resume.pth, see the end of the epoch loop)
+    keep_every_steps = config.get('keep_every_steps')
     num_workers = int(config.get('num_workers', 4))  # DataLoader workers per process
 
     # data and general
@@ -308,9 +317,30 @@ def train_ddlp(config_path='./configs/balls.json'):
         print(model_info)
     # prepare saving location
     run_name = f'{ds}_gddlp' + run_prefix
-    log_dir = prepare_logdir(runname=run_name, src_dir='./', accelerator=accelerator)
+    if resume_dir is None:
+        log_dir = prepare_logdir(runname=run_name, src_dir='./', accelerator=accelerator)
+    else:
+        log_dir = resume_dir
+        if accelerator.is_main_process:
+            for d in ('figures', 'saves'):
+                os.makedirs(os.path.join(log_dir, d), exist_ok=True)
+        accelerator.wait_for_everyone()
     fig_dir = os.path.join(log_dir, 'figures')
     save_dir = os.path.join(log_dir, 'saves')
+    resume_path = os.path.join(save_dir, 'resume.pth') if resume_dir is not None else None
+    resume_state = None
+    if resume_path is not None and os.path.exists(resume_path):
+        # every process loads the same state (weights before prepare(), the rest below)
+        resume_state = torch.load(resume_path, map_location='cpu', weights_only=False)
+        if resume_state['num_processes'] != accelerator.num_processes:
+            raise ValueError(f"{resume_path} was saved with {resume_state['num_processes']} processes, "
+                             f"this run has {accelerator.num_processes}")
+        model.load_state_dict(resume_state['model'])
+        resume_info = f"resuming from {resume_path}: epoch {resume_state['epoch']} done, " \
+                      f"iteration {resume_state['iteration']}"
+        accelerator.print(resume_info)
+        if accelerator.is_main_process:
+            log_line(log_dir, resume_info + '\n')
     if accelerator.is_main_process:
         save_config(log_dir, hparams)
         log_line(log_dir, model_info)
@@ -347,7 +377,8 @@ def train_ddlp(config_path='./configs/balls.json'):
                  f" | num_processes: {accelerator.num_processes} | batch_size per process: {batch_size}"
                  f" (global {batch_size * accelerator.num_processes})")
     if seed is not None:
-        path_info += f" | init_weights_sha256: {weights_hash.hexdigest()[:16]}"
+        weights_label = "init_weights_sha256" if resume_state is None else "resumed_weights_sha256"
+        path_info += f" | {weights_label}: {weights_hash.hexdigest()[:16]}"
     if accelerator.is_main_process:
         print(path_info)
         log_line(log_dir, path_info + '\n')
@@ -400,7 +431,32 @@ def train_ddlp(config_path='./configs/balls.json'):
 
     log_step_timing = log_step_timing and accelerator.device.type == 'cuda'
     path_checked = False
-    for epoch in range(start_epoch, num_epochs):
+    first_epoch = start_epoch
+    if resume_state is not None:
+        optimizer.load_state_dict(resume_state['optimizer'])
+        if scheduler is not None:
+            scheduler.load_state_dict(resume_state['scheduler'])
+        h = resume_state['history']
+        (losses, losses_rec, losses_kl, losses_kl_kp, losses_kl_feat, losses_kl_dyn, losses_kl_scale,
+         losses_kl_depth, losses_kl_obj_on, losses_kl_context, valid_losses, psnrs) = (
+            h['losses'], h['losses_rec'], h['losses_kl'], h['losses_kl_kp'], h['losses_kl_feat'],
+            h['losses_kl_dyn'], h['losses_kl_scale'], h['losses_kl_depth'], h['losses_kl_obj_on'],
+            h['losses_kl_context'], h['valid_losses'], h['psnrs'])
+        valid_loss, best_valid_loss, best_valid_epoch = h['valid_loss'], h['best_valid_loss'], h['best_valid_epoch']
+        if eval_im_metrics:
+            val_lpipss, val_lpips = h['val_lpipss'], h['val_lpips']
+            best_val_lpips, best_val_lpips_epoch = h['best_val_lpips'], h['best_val_lpips_epoch']
+        iteration, warmup_iteration = resume_state['iteration'], resume_state['warmup_iteration']
+        rng = resume_state['rng'][accelerator.process_index]  # this process's own RNG states
+        random.setstate(rng['python'])
+        np.random.set_state(rng['numpy'])
+        torch.set_rng_state(rng['torch'].cpu())
+        if rng['cuda'] is not None and accelerator.device.type == 'cuda':
+            torch.cuda.set_rng_state(rng['cuda'].cpu(), accelerator.device)
+        if rng['loader'] is not None and 'generator' in loader_kwargs:
+            loader_kwargs['generator'].set_state(rng['loader'].cpu())
+        first_epoch = resume_state['epoch'] + 1
+    for epoch in range(first_epoch, num_epochs):
         model.train()
         if log_step_timing:
             torch.cuda.reset_peak_memory_stats(accelerator.device)
@@ -775,6 +831,38 @@ def train_ddlp(config_path='./configs/balls.json'):
             ]
             save_metrics_data(metrics_data, run_name, save_dir=os.path.join(save_dir, 'metrics'))
             plot_training_metrics(metrics_data, run_name, fig_dir, max_plots_per_figure=4)
+        if resume_path is not None:
+            rng = {'python': random.getstate(), 'numpy': np.random.get_state(), 'torch': torch.get_rng_state(),
+                   'cuda': torch.cuda.get_rng_state(accelerator.device) if accelerator.device.type == 'cuda' else None,
+                   'loader': loader_kwargs['generator'].get_state() if 'generator' in loader_kwargs else None}
+            rngs = gather_object([rng])  # one entry per process, in process order
+            if accelerator.is_main_process:
+                history = dict(losses=losses, losses_rec=losses_rec, losses_kl=losses_kl, losses_kl_kp=losses_kl_kp,
+                               losses_kl_feat=losses_kl_feat, losses_kl_dyn=losses_kl_dyn,
+                               losses_kl_scale=losses_kl_scale, losses_kl_depth=losses_kl_depth,
+                               losses_kl_obj_on=losses_kl_obj_on, losses_kl_context=losses_kl_context,
+                               valid_losses=valid_losses, psnrs=psnrs, valid_loss=valid_loss,
+                               best_valid_loss=best_valid_loss, best_valid_epoch=best_valid_epoch)
+                if eval_im_metrics:
+                    history.update(val_lpipss=val_lpipss, val_lpips=val_lpips, best_val_lpips=best_val_lpips,
+                                   best_val_lpips_epoch=best_val_lpips_epoch)
+                state = {'epoch': epoch, 'iteration': iteration, 'warmup_iteration': warmup_iteration,
+                         'num_processes': accelerator.num_processes,
+                         'model': accelerator.unwrap_model(model).state_dict(), 'optimizer': optimizer.state_dict(),
+                         'scheduler': scheduler.state_dict() if scheduler is not None else None,
+                         'history': history, 'rng': rngs}
+                if keep_every_steps and iteration % keep_every_steps == 0:
+                    # before resume.pth: a kill between the two saves redoes this epoch, which writes these weights
+                    # again (overwritten, so a kept file always belongs to the run that continues)
+                    keep_path = os.path.join(save_dir, 'keep', f'{ds}_gddlp{run_prefix}_{iteration}.pth')
+                    os.makedirs(os.path.dirname(keep_path), exist_ok=True)
+                    torch.save(state['model'], keep_path + '.tmp')
+                    os.replace(keep_path + '.tmp', keep_path)
+                    log_line(log_dir, f'kept model weights: {keep_path}\n')
+                torch.save(state, resume_path + '.tmp')
+                os.replace(resume_path + '.tmp', resume_path)  # atomic: a kill during the save keeps the old state
+                log_line(log_dir, f'resume state saved: epoch {epoch}, iteration {iteration}\n')
+            accelerator.wait_for_everyone()
 
     accelerator.wait_for_everyone()
     unwrapped_model = accelerator.unwrap_model(model)
