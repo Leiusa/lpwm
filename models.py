@@ -151,6 +151,9 @@ class DLP(nn.Module):
                  # opt-in gated delta-rule recurrent memory per particle slot next to the temporal attention of the
                  # context/dynamics transformers (TemporalMemory), for use with a short temporal_window
                  temporal_memory=False,
+                 # opt-in time embedding min(t, cap) on the language tokens of the context transformer (DLPContext
+                 # lang_time_cap); None = off; needs language_condition and temporal_pos 'rel_bias'/'none'
+                 lang_time_cap=None,
                  ):
         super(DLP, self).__init__()
         """
@@ -403,6 +406,9 @@ class DLP(nn.Module):
             if temporal_rope or temporal_vgain:
                 raise ValueError("temporal_memory is exclusive with temporal_rope / temporal_vgain")
         self.temporal_memory = temporal_memory
+        if lang_time_cap is not None and not self.is_dynamics_model:
+            raise ValueError("lang_time_cap only applies to dynamics models (timestep_horizon > 1)")
+        self.lang_time_cap = lang_time_cap  # further checks in DLPContext
         # global latent context: EXPERIMENTAL, NOT USED IN THE PAPER
         self.global_ctx_pool = global_ctx_pool
         self.pool_ctx_dim = pool_ctx_dim
@@ -573,6 +579,7 @@ class DLP(nn.Module):
                                          temporal_rope=temporal_rope,
                                          temporal_vgain=temporal_vgain,
                                          temporal_memory=temporal_memory,
+                                         lang_time_cap=lang_time_cap,
                                          )
             self.encoder_module.ctx_enc = self.ctx_module
         else:

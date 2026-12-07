@@ -402,6 +402,7 @@ def load_dlp_from_config(conf_path, ckpt_path=None, model_type='gddlp'):
                 temporal_rope=config.get('temporal_rope', False),  # rotary time position (opt-in)
                 temporal_vgain=config.get('temporal_vgain', False),  # per-offset value gain (opt-in)
                 temporal_memory=config.get('temporal_memory', False),  # recurrent memory (opt-in)
+                lang_time_cap=config.get('lang_time_cap', None),  # language-token time embedding (opt-in)
                 )
     if ckpt_path is not None:
         try:

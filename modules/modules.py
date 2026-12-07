@@ -5888,8 +5888,25 @@ class DLPContext(nn.Module):
                  temporal_rope=False,  # opt-in rotary time position, see ParticleSpatioTemporalTransformer
                  temporal_vgain=False,  # opt-in per-offset value gain, see ParticleSpatioTemporalTransformer
                  temporal_memory=False,  # opt-in recurrent memory, see ParticleSpatioTemporalTransformer
+                 lang_time_cap=None,  # opt-in time embedding on the language tokens, see below
                  ):
         super(DLPContext, self).__init__()
+        # lang_time_cap (opt-in, default None = off): adds a learned time embedding, indexed by min(t, cap), to the
+        # AdaLN condition of the language tokens only ('self' language conditioning). t counts frames from the start
+        # of the clip (training) or of the rollout (DLPDynamics.sample passes the absolute index of the first frame),
+        # so a frame's index never changes when the window slides and the sliding kv cache stays valid; the cap keeps
+        # every index inside the range seen in training. For temporal_pos 'rel_bias' / 'none', whose language tokens
+        # are otherwise identical at every frame. The embedding is drawn from its own generator after everything
+        # else, so all other weights initialise exactly as without it.
+        if lang_time_cap is not None:
+            if isinstance(lang_time_cap, bool) or not isinstance(lang_time_cap, int) or lang_time_cap < 0:
+                raise ValueError(f"lang_time_cap must be None or an int >= 0, got {lang_time_cap!r}")
+            if not (language_condition and language_condition_type == 'self'):
+                raise ValueError("lang_time_cap needs language_condition with language_condition_type 'self'")
+            if temporal_pos == 'abs_adaln':
+                raise ValueError("lang_time_cap is for temporal_pos 'rel_bias' / 'none' (abs_adaln already gives "
+                                 "the language tokens their frame index)")
+        self.lang_time_cap = lang_time_cap
         self.temporal_window = temporal_window
         self.temporal_rope = temporal_rope
         self.temporal_vgain = temporal_vgain
@@ -6121,6 +6138,8 @@ class DLPContext(nn.Module):
         pte_action_cond = (self.action_condition or self.random_action_condition) and not self.action_as_particle
         pte_goal_cond = (self.img_goal_condition and self.img_goal_condition_type == 'adaln')
         pte_context_cond = pte_action_cond or pte_goal_cond or self.particle_pool_adaln or self.pos_embed_p_adaln
+        if self.lang_time_cap is not None:
+            pte_context_cond = True  # the language time embedding enters through the AdaLN condition
         lang_cross_attn = (self.language_condition and self.language_condition_type == 'cross')
         img_goal_cross_attn = (self.img_goal_condition and self.img_goal_condition_type == 'cross')
         cross_attn = lang_cross_attn or img_goal_cross_attn
@@ -6221,6 +6240,11 @@ class DLPContext(nn.Module):
                                                         output_ctx_logvar=(ctx_dist != 'categorical'),
                                                         conditional=False, cond_dim=0)
         self.init_weights()
+        if self.lang_time_cap is not None:
+            # own generator: the global RNG stream, hence every other weight's init, is unchanged
+            g = torch.Generator().manual_seed(0)
+            self.lang_time_embed = nn.Parameter(
+                self.embed_init_std * torch.randn(1, self.lang_time_cap + 1, 1, self.hidden_dim, generator=g))
 
     def init_weights(self):
         self.posterior_decoder.init_weights()
@@ -6230,9 +6254,11 @@ class DLPContext(nn.Module):
     def encode_all(self, z, z_scale, z_obj_on, z_depth, z_features, z_bg_features=None, z_base_var=None,
                    z_score=None, patch_id_embed=None, deterministic=False, warmup=False,
                    detach_before_proj=False, encode_posterior=True, encode_prior=True, actions=None, actions_mask=None,
-                   lang_embed=None, z_goal=None, detach_z_goal=False, kv_cache=None):
+                   lang_embed=None, z_goal=None, detach_z_goal=False, kv_cache=None, t_start=0):
         """
         kv_cache: see ParticleSpatioTemporalTransformer.forward (inference only; inputs = the new timesteps)
+        t_start: frame index of the first input timestep counted from the start of the clip / rollout; used only by
+            the opt-in lang_time_cap (DLPDynamics.sample passes it, every other caller starts at 0)
         output order:
         if with_bg and ctx_pool_mode='token': [n_particles, bg, ctx, ctx_token*]
         else: [n_particles, ctx, ctx_token*]
@@ -6279,6 +6305,7 @@ class DLPContext(nn.Module):
         particle_projection = particle_projection + p_embeddings
 
         c = c_a = c_r = c_g = l = None  # conditions
+        n_lang_tokens = 0  # set when language tokens are appended to the particles ('self')
         if self.img_goal_condition and z_goal is None:
             particle_projection, goal_projection = particle_projection.split([particle_projection.shape[1] - 1, 1],
                                                                              dim=1)
@@ -6402,6 +6429,7 @@ class DLPContext(nn.Module):
                 particle_projection = torch.cat([particle_projection, l[:particle_projection.shape[0]]], dim=2)
                 # [bs, T, n_p + n_l, dim], if n_views > 1, we make sure the effective batch size is the same
                 # note that we assume the language instruction is the same for all views here
+                n_lang_tokens = l.shape[2]  # the language tokens are the last n_lang_tokens of dim 2
                 l = None
 
         if self.particle_pool_adaln:
@@ -6441,6 +6469,14 @@ class DLPContext(nn.Module):
             else:
                 c = c_objon
 
+
+        if self.lang_time_cap is not None and n_lang_tokens > 0:
+            # opt-in: time embedding min(t, cap) on the language tokens' AdaLN condition only
+            n_t, n_tok = particle_projection.shape[1], particle_projection.shape[2]
+            t_idx = torch.arange(t_start, t_start + n_t, device=particle_projection.device).clamp(max=self.lang_time_cap)
+            e_lang = self.lang_time_embed[:, t_idx].expand(1, n_t, n_lang_tokens, -1)  # [1, T, n_l, d]
+            e_full = torch.cat([e_lang.new_zeros(1, n_t, n_tok - n_lang_tokens, e_lang.shape[-1]), e_lang], dim=2)
+            c = e_full.expand(particle_projection.shape[0], -1, -1, -1) if c is None else c + e_full
 
         particles_out = self.pte(particle_projection, c=c, l=l, kv_cache=kv_cache)
         # [bs, ts, n, f]
@@ -6581,12 +6617,12 @@ class DLPContext(nn.Module):
     def forward(self, z, z_scale, z_obj_on, z_depth, z_features, z_bg_features=None, z_base_var=None,
                 z_score=None, patch_id_embed=None, deterministic=False, warmup=False,
                 encode_posterior=True, encode_prior=True, actions=None, actions_mask=None, lang_embed=None,
-                z_goal=None, kv_cache=None):
+                z_goal=None, kv_cache=None, t_start=0):
         output_dict = self.encode_all(z, z_scale, z_obj_on, z_depth, z_features, z_bg_features, z_base_var, z_score,
                                       patch_id_embed, deterministic=deterministic, warmup=warmup,
                                       encode_posterior=encode_posterior, encode_prior=encode_prior, actions=actions,
                                       actions_mask=actions_mask, lang_embed=lang_embed, z_goal=z_goal,
-                                      kv_cache=kv_cache)
+                                      kv_cache=kv_cache, t_start=t_start)
         return output_dict
 
 
@@ -6954,7 +6990,8 @@ class DLPDynamics(nn.Module):
                                                        actions_mask=actions_mask_in,
                                                        lang_embed=lang_embed,
                                                        z_goal=z_goal,
-                                                       kv_cache=ctx_cache)
+                                                       kv_cache=ctx_cache,
+                                                       t_start=ctx_lo)  # absolute index (lang_time_cap only)
                     if ctx_cache is not None:
                         ctx_cache['end'] = end_step
                     z_context_last = ctx_dec_out['z_context_dyn'][:, -1:]

@@ -290,6 +290,7 @@ def train_ddlp(config_path='./configs/balls.json'):
                 temporal_rope=config.get('temporal_rope', False),  # rotary time position (opt-in)
                 temporal_vgain=config.get('temporal_vgain', False),  # per-offset value gain (opt-in)
                 temporal_memory=config.get('temporal_memory', False),  # recurrent memory (opt-in)
+                lang_time_cap=config.get('lang_time_cap', None),  # language-token time embedding (opt-in)
                 # opt-in optimizations (default off = original path)
                 fused_composite=fused_composite,
                 particle_dec_channels_last=particle_dec_channels_last,
@@ -323,7 +324,7 @@ def train_ddlp(config_path='./configs/balls.json'):
     log_line(log_dir, backup_info)
     print(backup_info)
     # which optimized path this run actually uses (checked again after the first step)
-    path_info = (f"temporal_pos: {config.get('temporal_pos', 'abs_adaln')} | temporal_window: {config.get('temporal_window', None)} | temporal_rope: {config.get('temporal_rope', False)} | temporal_vgain: {config.get('temporal_vgain', False)} | temporal_memory: {config.get('temporal_memory', False)} | STN backend: {lpwm_stn.get_backend_name()} | fused_composite: {model.decoder_module.fused_composite}"
+    path_info = (f"temporal_pos: {config.get('temporal_pos', 'abs_adaln')} | temporal_window: {config.get('temporal_window', None)} | temporal_rope: {config.get('temporal_rope', False)} | temporal_vgain: {config.get('temporal_vgain', False)} | temporal_memory: {config.get('temporal_memory', False)} | lang_time_cap: {config.get('lang_time_cap', None)} | STN backend: {lpwm_stn.get_backend_name()} | fused_composite: {model.decoder_module.fused_composite}"
                  f" | particle_dec_channels_last: {model.decoder_module.particle_dec_channels_last}"
                  f" | torch_compile: {compile_mode} | tf32_matmul: {torch.backends.cuda.matmul.allow_tf32}"
                  f" | cudnn_benchmark: {torch.backends.cudnn.benchmark}"
