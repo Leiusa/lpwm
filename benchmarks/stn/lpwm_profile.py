@@ -25,6 +25,14 @@ Use --override key=value to change config entries (e.g. particle count:
 n_kp_per_patch=2 -> 512 prior particles with patch_size 8 at 128x128), --tf32-matmul to allow TF32 for matmul
 (a precision change, measured only when asked).
 
+Opt-in (added 2026-11-19 for the Bridge profile; without them nothing changes):
+  --train-inputs  pass the conditioning inputs that train_lpwm_accelerate.py passes, from the same batch entries:
+                  actions = batch[1] (action_condition), lang_embed = batch[3] (language_condition),
+                  done_mask = batch[-1] (use_ep_done_mask), x_goal = batch[3] (image_goal_condition).
+                  Without it only the frames are passed (done_mask=None), as before.
+  --ckpt PATH     load trained weights (state_dict, weights_only, strict) before the steps: checks that the model
+                  built here has exactly the trained architecture. Speed does not depend on the weights.
+
     cd ~/dlp-lpwm-optimization && python lpwm/benchmarks/stn/lpwm_profile.py --config cfg_lpwm_D.json --out prof_lpwm_D
 """
 import argparse
@@ -94,6 +102,9 @@ def main():
                          "split and kernel categories are reported. Use 'default' for the kernel breakdown: with "
                          "reduce-overhead the kernels run inside CUDA graph replays and may not be listed individually.")
     ap.add_argument("--out", default="prof_lpwm")
+    ap.add_argument("--train-inputs", action="store_true",
+                    help="pass actions / lang_embed / done_mask / x_goal as train_lpwm_accelerate.py does (opt-in)")
+    ap.add_argument("--ckpt", default=None, help="load trained weights (strict) before the steps (opt-in)")
     args = ap.parse_args()
 
     repo = os.path.abspath(args.repo_root)
@@ -121,6 +132,10 @@ def main():
         p = os.path.join(tmp, "cfg.json")
         json.dump(cfg, open(p, "w"))
         model, _, _ = build(p, "cuda")
+    if args.ckpt:
+        state = torch.load(args.ckpt, map_location="cpu", weights_only=True)
+        model.load_state_dict(state, strict=True)
+        print(f"loaded {args.ckpt} (strict): the built model has the trained architecture", flush=True)
     model.train()
     T = cfg["timestep_horizon"]
     recon = LossLPIPS(normalized_rgb=cfg["normalize_rgb"]).to("cuda")
@@ -174,15 +189,30 @@ def main():
             m.register_forward_pre_hook(pre(name))
             m.register_forward_hook(post(name))
 
+    def train_inputs(batch):
+        # the same batch entries train_lpwm_accelerate.py reads (only with --train-inputs)
+        d = {}
+        if cfg.get("action_condition", False):
+            d["actions"] = batch[1].to("cuda", non_blocking=True)
+        if cfg.get("language_condition", False):
+            d["lang_embed"] = batch[3].to("cuda", non_blocking=True)
+        if cfg.get("use_ep_done_mask", False):
+            d["done_mask"] = batch[-1].to("cuda", non_blocking=True)
+        if cfg.get("image_goal_condition", False):
+            d["x_goal"] = batch[3].to("cuda", non_blocking=True)
+        return d
+
     def one_step(record, scope=False):
-        x = next(it)[0].to("cuda", non_blocking=True)
+        batch = next(it)
+        x = batch[0].to("cuda", non_blocking=True)
+        step_kw = {**kw, **train_inputs(batch)} if args.train_inputs else kw
         ev = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
         rec["active"] = record
         rec["scope"] = scope
         if args.compile == "reduce-overhead":
             torch.compiler.cudagraph_mark_step_begin()
         ev[0].record()
-        out = step_model(x, **kw)
+        out = step_model(x, **step_kw)
         loss = out["loss_dict"]["loss"]
         ev[1].record()
         rec["active"] = False
@@ -258,6 +288,7 @@ def main():
     prof.export_chrome_trace(os.path.join(args.out, "trace.json"))
 
     result = {"config": os.path.abspath(args.config), "overrides": args.override, "tf32_matmul": args.tf32_matmul,
+              "train_inputs": args.train_inputs, "ckpt": args.ckpt,
               "cudnn_benchmark": torch.backends.cudnn.benchmark, "cudnn_deterministic": torch.backends.cudnn.deterministic,
               "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__, "stn_backend": lpwm_stn.get_backend_name(),
               "fused_composite": bool(cfg.get("fused_composite", False)),
@@ -305,7 +336,8 @@ def main():
     print(f"== {result['gpu']} | backend={result['stn_backend']} fused={result['fused_composite']} cl={result['particle_dec_channels_last']} "
           f"tf32_matmul={args.tf32_matmul} cudnn_benchmark={torch.backends.cudnn.benchmark} "
           f"cudnn_deterministic={torch.backends.cudnn.deterministic} compile={args.compile} | batch {cfg['batch_size']} x {T + 1} frames | particles: "
-          f"prior {model.n_kp_prior}, encoder {model.n_kp_enc}, decoder {model.n_kp_dec} | overrides {args.override}")
+          f"prior {model.n_kp_prior}, encoder {model.n_kp_enc}, decoder {model.n_kp_dec} | overrides {args.override}"
+          f" | train_inputs={args.train_inputs} ckpt={args.ckpt}")
     print(f"step {s['step_ms']:.1f} ms = forward {s['forward_ms']:.1f} + backward {s['backward_ms']:.1f} + optimizer "
           f"{s['optimizer_ms']:.1f} | peak allocated {peak_alloc / 1e3:.1f} GB")
     if args.compile:
